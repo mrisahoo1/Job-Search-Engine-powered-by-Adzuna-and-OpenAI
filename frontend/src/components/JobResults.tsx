@@ -14,7 +14,7 @@ export function JobResults({ results, selectedId, onSelect, loading }: JobResult
       <div className="panel__header">
         <div>
           <p className="eyebrow">Ranked opportunities</p>
-          <h2 id="results-heading">Matches</h2>
+          <h2 id="results-heading">Matches ({results.length})</h2>
         </div>
         {loading && <Loader2 className="spin" size={18} />}
       </div>
@@ -37,9 +37,9 @@ export function JobResults({ results, selectedId, onSelect, loading }: JobResult
             <span className="muted"><MapPin size={14} /> {result.job.location || 'Location not stated'}</span>
             <span className="job-card__signals">
               <span>{result.job.remote === 'yes' ? 'Remote' : result.job.remote === 'no' ? 'Onsite' : 'Remote unknown'}</span>
-              <span><ShieldCheck size={13} /> Visa {result.job.visaSponsorship}</span>
+              <span><ShieldCheck size={13} /> {result.job.visaSponsorship === 'yes' ? 'Visa support indicated' : result.job.visaSponsorship === 'no' ? 'No sponsorship' : 'Visa unknown'}</span>
             </span>
-            <span className="muted">{result.job.sourceName}</span>
+            <span className="muted">{result.job.sourceName} &middot; {result.job.country || 'Check eligibility'}</span>
           </button>
         ))}
       </div>
@@ -48,5 +48,6 @@ export function JobResults({ results, selectedId, onSelect, loading }: JobResult
 }
 
 export function ApplyLink({ href }: { href: string }) {
-  return <a className="text-link" href={href} target="_blank" rel="noreferrer"><ExternalLink size={15} /> Apply link</a>;
+  if (!/^https?:\/\//i.test(href)) return null;
+  return <a className="text-link" href={href} target="_blank" rel="noreferrer"><ExternalLink size={15} /> View posting</a>;
 }

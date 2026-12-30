@@ -18,6 +18,13 @@ UK_LOCATION_HINTS = {
 }
 
 COUNTRY_HINTS = {
+    'Germany': {'berlin', 'munich', 'hamburg', 'frankfurt', 'deutschland'},
+    'France': {'paris', 'lyon'},
+    'Ireland': {'dublin', 'cork'},
+    'Netherlands': {'amsterdam', 'rotterdam', 'utrecht'},
+    'Spain': {'madrid', 'barcelona'},
+    'Sweden': {'stockholm', 'gothenburg'},
+    'Denmark': {'copenhagen'},
     'India': {'india', 'bengaluru', 'bangalore', 'delhi', 'gurugram', 'gurgaon', 'mumbai', 'pune', 'hyderabad', 'chennai'},
     'United States': {'united states', 'usa', 'u.s.', 'us', 'nyc', 'new york', 'san francisco', 'california', 'seattle', 'washington', 'austin', 'texas', 'boston', 'massachusetts'},
     'Australia': {'australia', 'sydney', 'melbourne', 'brisbane', 'perth', 'adelaide', 'canberra'},
@@ -26,24 +33,29 @@ COUNTRY_HINTS = {
 
 def detect_remote_signal(text: str) -> Signal:
     haystack = text.lower()
-    if re.search(r'onsite only|on-site only|must be onsite|office only', haystack):
+    if re.search(r'not remote|no remote|remote work is not|onsite only|on-site only|must be onsite|office only', haystack):
         return 'no'
-    if re.search(r'remote|work from home|home-office|home office|distributed|anywhere', haystack):
+    if re.search(r'remote|work from home|home-office|home office|work from anywhere', haystack):
         return 'yes'
     return 'unknown'
 
 
 def detect_visa_signal(text: str) -> Signal:
     haystack = text.lower()
-    if re.search(r'no visa sponsorship|cannot sponsor|must already have work authorization|must have work authorisation|no sponsorship', haystack):
+    if re.search(r'visa sponsorship (is )?not|unable to sponsor|no visa sponsorship|cannot sponsor|must already have work authorization|must have work authorisation|no sponsorship', haystack):
         return 'no'
-    if re.search(r'visa sponsorship|sponsor visa|relocation support|work permit support|blue card|visa support', haystack):
+    if re.search(r'visa sponsorship|sponsor visa|work permit support|blue card|visa support', haystack):
         return 'yes'
     return 'unknown'
 
 
 def detect_country(text: str) -> str:
     haystack = text.lower()
+    code = text.split(',')[-1].strip()
+    codes = {'DE': 'Germany', 'NL': 'Netherlands', 'FR': 'France', 'GB': 'United Kingdom',
+             'IE': 'Ireland', 'SE': 'Sweden', 'DK': 'Denmark', 'ES': 'Spain', 'AU': 'Australia', 'US': 'United States'}
+    if code in codes:
+        return codes[code]
     if _contains_uk_hint(haystack):
         return 'United Kingdom'
     for country, hints in COUNTRY_HINTS.items():

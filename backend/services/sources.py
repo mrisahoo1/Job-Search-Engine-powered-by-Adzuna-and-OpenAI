@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import html
 import json
@@ -58,6 +59,8 @@ class DiscoveredJobLink:
 OFFICIAL_COMPANIES: dict[str, OfficialCompanySource] = {
     'bmw': OfficialCompanySource('official:bmw', 'BMW Careers', 'career_hint', 'https://www.bmwgroup.jobs/'),
     'example-greenhouse': OfficialCompanySource('official:example-greenhouse', 'Greenhouse Example Board', 'greenhouse', 'https://boards-api.greenhouse.io/v1/boards/vaulttec/jobs?content=true', 'vaulttec'),
+    'cloudflare': OfficialCompanySource('official:cloudflare', 'Cloudflare Careers', 'greenhouse', 'https://boards-api.greenhouse.io/v1/boards/cloudflare/jobs?content=true', 'cloudflare'),
+    'gitlab': OfficialCompanySource('official:gitlab', 'GitLab Careers', 'greenhouse', 'https://boards-api.greenhouse.io/v1/boards/gitlab/jobs?content=true', 'gitlab'),
     'stripe': OfficialCompanySource('official:stripe', 'Stripe Careers', 'greenhouse', 'https://boards-api.greenhouse.io/v1/boards/stripe/jobs?content=true', 'stripe'),
 }
 
@@ -77,7 +80,7 @@ def build_adzuna_url(
     page: int = 1,
     results_per_page: int = ADZUNA_DEFAULT_RESULTS_PER_PAGE,
 ) -> str:
-    country_code = _adzuna_country(preferences.region)
+    country_code = _adzuna_country(preferences)
     params = urllib.parse.urlencode({
         'app_id': app_id,
         'app_key': app_key,
@@ -130,6 +133,11 @@ def fetch_adzuna(preferences: SearchPreference) -> SourceResult:
     if not app_id or not app_key:
         return SourceResult('adzuna', [], SourceStatus('adzuna', 'disabled', 'Adzuna credentials not configured.'))
 
+    try:
+        _adzuna_country(preferences)
+    except ValueError as error:
+        return SourceResult('adzuna', [], SourceStatus('adzuna', 'unsupported', str(error)))
+
     results_per_page = _env_int('ADZUNA_RESULTS_PER_PAGE', ADZUNA_DEFAULT_RESULTS_PER_PAGE, minimum=1, maximum=50)
     max_results = _env_int('ADZUNA_MAX_RESULTS', ADZUNA_DEFAULT_MAX_RESULTS, minimum=0, maximum=5000)
     fetched_at = _now()
@@ -137,32 +145,41 @@ def fetch_adzuna(preferences: SearchPreference) -> SourceResult:
     total_count = 0
     page = 1
     pages_fetched = 0
+    seen = set()
 
     while max_results == 0 or len(jobs) < max_results:
         try:
             payload = _read_json(build_adzuna_url(preferences, app_id, app_key, page=page, results_per_page=results_per_page))
+            if not isinstance(payload, dict) or not isinstance(payload.get('results'), list):
+                raise ValueError('Malformed response')
         except Exception as exc:
-            if jobs:
-                total_label = total_count if total_count else len(jobs)
-                return SourceResult(
-                    'adzuna',
-                    jobs,
-                    SourceStatus('adzuna', 'degraded', f'{len(jobs)} of {total_label} jobs returned before page {page} failed: {exc}'),
-                )
-            raise
+            reason = {401: 'Credentials rejected', 403: 'Access denied', 429: 'Rate limit reached'}.get(
+                getattr(exc, 'code', None), 'Provider unavailable or invalid response')
+            message = f'{len(jobs)} jobs returned before page {page} failed. {reason}.'
+            return SourceResult('adzuna', jobs, SourceStatus('adzuna', 'degraded', message))
 
         pages_fetched += 1
         if page == 1:
             total_count = _int_value(payload.get('count'))
-        items = payload.get('results', []) if isinstance(payload, dict) else []
+        items = payload['results']
         if not items:
             break
 
-        remaining = len(items) if max_results == 0 else max_results - len(jobs)
-        for item in items[:remaining]:
+        before = len(jobs)
+        for item in items:
+            if not isinstance(item, dict):
+                continue
             job = normalize_adzuna_job(item, len(jobs), fetched_at)
-            if job:
-                jobs.append(job)
+            if not job or job.apply_url in seen:
+                continue
+            seen.add(job.apply_url)
+            if not job.country and len(preferences.countries) == 1:
+                job.country = preferences.countries[0]
+            jobs.append(job)
+            if max_results and len(jobs) >= max_results:
+                break
+        if before == len(jobs):
+            return SourceResult('adzuna', jobs, SourceStatus('adzuna', 'degraded', f'No new valid listings on page {page}.'))
 
         if max_results and len(jobs) >= max_results:
             break
@@ -186,6 +203,8 @@ def fetch_official_companies(preferences: SearchPreference) -> SourceResult:
     jobs: list[JobPosting] = []
     statuses: list[str] = []
     for source in selected:
+        if source.source_id == 'official:example-greenhouse':
+            continue
         if source.kind == 'greenhouse':
             try:
                 payload = _read_json(source.url)
@@ -195,14 +214,13 @@ def fetch_official_companies(preferences: SearchPreference) -> SourceResult:
             except Exception as exc:
                 statuses.append(f'{source.name}: degraded ({exc})')
         else:
-            jobs.extend(_official_hint_jobs(source, preferences, fetched_at))
-            statuses.append(f'{source.name}: official careers link added')
-    return SourceResult('official', jobs, SourceStatus('official', 'available', '; '.join(statuses) if statuses else 'No official company sources selected'))
+            statuses.append(f'{source.name}: no posting feed')
+    return SourceResult('official', jobs, SourceStatus('official', 'degraded' if any('degraded' in msg for msg in statuses) else 'available', '; '.join(statuses) if statuses else 'No official company sources selected'))
 
 
 def seeded_source(preferences: SearchPreference) -> SourceResult:
     fetched_at = _now()
-    return SourceResult('seeded', _seeded_jobs(preferences, fetched_at), SourceStatus('seeded', 'available', 'Query-sensitive fallback examples available'))
+    return SourceResult('seeded', _seeded_jobs(preferences, fetched_at), SourceStatus('seeded', 'available', 'Sample search using a fictional resume and role'))
 
 
 def normalize_arbeitnow_job(item: dict[str, Any], index: int, fetched_at: str) -> JobPosting | None:
@@ -217,7 +235,7 @@ def normalize_arbeitnow_job(item: dict[str, Any], index: int, fetched_at: str) -
     location_text = f'{location} {description}'
     return JobPosting(
         id=f"arbeitnow:{_string(item.get('slug') or item.get('id')) or index}", source_id='arbeitnow', source_name='Arbeitnow', title=title, company=company,
-        location=location, country=detect_country(location_text), remote=_signal_from_value(item.get('remote')) or detect_remote_signal(location_text),
+        location=location, country=detect_country(location), remote=_signal_from_value(item.get('remote')) or detect_remote_signal(location_text),
         visa_sponsorship=_signal_from_value(item.get('visa_sponsorship')) or detect_visa_signal(description), description=description,
         tags=_array(item.get('tags') or item.get('job_types') or item.get('skills')), posted_at=_string(item.get('created_at') or item.get('date')) or None,
         apply_url=apply_url, fetched_at=fetched_at,
@@ -281,17 +299,6 @@ def normalize_greenhouse_job(source: OfficialCompanySource, item: dict[str, Any]
     )
 
 
-def _official_hint_jobs(source: OfficialCompanySource, preferences: SearchPreference, fetched_at: str) -> list[JobPosting]:
-    query = urllib.parse.quote(preferences.query)
-    return [JobPosting(
-        id=f'{source.source_id}:careers-search', source_id=source.source_id, source_name=source.name,
-        title=f'{preferences.query.title()} roles at {source.name.replace(" Careers", "")}', company=source.name.replace(' Careers', ''),
-        location=', '.join(preferences.countries) or 'Global / Remote', country=preferences.countries[0] if preferences.countries else '', remote='unknown', visa_sponsorship='unknown',
-        description=f'Official company careers source. Open the link and search for "{preferences.query}". This is included as a compliant official-site source when no public API is available.',
-        tags=['official careers', preferences.query], posted_at=None, apply_url=f'{source.url}?q={query}', fetched_at=fetched_at,
-    )]
-
-
 def _seeded_jobs(preferences: SearchPreference, fetched_at: str) -> list[JobPosting]:
     region = normalize_region({'region': preferences.region})
     query = preferences.query.lower()
@@ -310,7 +317,7 @@ def _seeded_jobs(preferences: SearchPreference, fetched_at: str) -> list[JobPost
     country = region.countries[0] if region.countries else 'Remote'
     location = f'{country} / Remote' if country else 'Remote / Global'
     return [JobPosting(
-        id=f'seeded:{preferences.region}:{re.sub(r"[^a-z0-9]+", "-", query).strip("-") or "job"}', source_id='seeded', source_name='Seeded Query Examples',
+        id=f'seeded:{preferences.region}:{re.sub(r"[^a-z0-9]+", "-", query).strip("-") or "job"}', source_id='seeded', source_name='Sample data',
         title=title, company='Northstar Labs' if preferences.region == 'eu_uk' else 'Atlas Careers', location=location, country=country if country != 'Remote' else '',
         remote='yes', visa_sponsorship='yes' if preferences.region in {'eu_uk', 'remote_global'} else 'unknown',
         description=f'{description} Region focus: {region.label}. Visa and relocation support depends on role.', tags=tags,
@@ -318,8 +325,13 @@ def _seeded_jobs(preferences: SearchPreference, fetched_at: str) -> list[JobPost
     )]
 
 
-def _adzuna_country(region: str) -> str:
-    return {'india': 'in', 'us': 'us', 'australia': 'au', 'eu_uk': 'gb', 'remote_global': 'gb'}.get(region, 'gb')
+def _adzuna_country(preferences: SearchPreference) -> str:
+    markets = {'Germany': 'de', 'France': 'fr', 'Netherlands': 'nl', 'United Kingdom': 'gb',
+               'India': 'in', 'Australia': 'au', 'United States': 'us'}
+    countries = preferences.countries or normalize_region({'region': preferences.region}).countries
+    if len(countries) != 1 or countries[0] not in markets:
+        raise ValueError('Select a supported Adzuna country or use live search.')
+    return markets[countries[0]]
 
 
 def _read_json(url: str) -> Any:
@@ -382,7 +394,7 @@ def fetch_deep_live(preferences: SearchPreference) -> SourceResult:
     status = 'available'
 
     feed_jobs, feed_messages = _fetch_deep_public_feeds(preferences, fetched_at)
-    jobs.extend(feed_jobs)
+    jobs.extend(job for job in feed_jobs if _location_matches(job, preferences))
     messages.extend(feed_messages)
 
     discovered, discovery_messages = _discover_deep_links(preferences)
@@ -390,36 +402,31 @@ def fetch_deep_live(preferences: SearchPreference) -> SourceResult:
 
     crawled = 0
     protected = 0
-    snippet_jobs = 0
     for link in discovered:
-        if len(jobs) >= max_results:
-            break
-        if link.link_only or is_protected_job_domain(link.url):
+        if link.link_only or is_protected_job_domain(link.url) or not _public_board_url(link.url):
             protected += 1
-            snippet = _job_from_discovered_link(link, preferences, fetched_at)
-            if snippet and _job_matches_query(snippet, preferences):
-                jobs.append(snippet)
-                snippet_jobs += 1
             continue
         if crawled >= crawl_limit:
             continue
+        crawled += 1
         try:
             page = _read_text(link.url)
         except Exception:
             status = 'degraded'
             continue
-        crawled += 1
         job = _extract_job_from_html(link.url, page, link.source_id, link.source_name, fetched_at, fallback=link)
-        if job and _job_matches_query(job, preferences):
+        if job and _location_matches(job, preferences) and _job_matches_query(job, preferences):
             jobs.append(job)
 
-    jobs = _dedupe_deep_jobs(jobs)[:max_results]
+    jobs = _dedupe_deep_jobs(jobs)
+    jobs = [job for job in jobs if (not preferences.remote_only or job.remote == 'yes')
+            and (preferences.visa_sponsorship != 'required' or job.visa_sponsorship == 'yes')]
+    jobs.sort(key=lambda job: (preferences.query.lower() in job.title.lower(), 'json-ld' in job.tags), reverse=True)
+    jobs = jobs[:max_results]
     if protected:
-        messages.append(f'{protected} Tavily/search links used as snippet-only results')
+        messages.append(f'{protected} unverified links excluded')
     if crawled:
         messages.append(f'{crawled} public pages crawled')
-    if snippet_jobs:
-        messages.append(f'{snippet_jobs} snippet-only links added')
     if not jobs and status == 'available':
         status = 'degraded'
     return SourceResult('deep', jobs, SourceStatus('deep', status, '; '.join(messages) if messages else 'Deep search found no public results.'))
@@ -444,16 +451,27 @@ def normalize_remoteok_job(item: dict[str, Any], index: int, fetched_at: str) ->
     )
 
 
+def _location_matches(job: JobPosting, preferences: SearchPreference) -> bool:
+    if preferences.region == 'remote_global':
+        return job.remote == 'yes'
+    if preferences.countries and job.country not in preferences.countries:
+        return not job.country and len(preferences.countries) > 1 and 'europe' in job.location.lower() and preferences.region == 'eu_uk'
+    return True
+
+
 def _fetch_deep_public_feeds(preferences: SearchPreference, fetched_at: str) -> tuple[list[JobPosting], list[str]]:
     messages: list[str] = []
     jobs: list[JobPosting] = []
-    for label, fetcher in [
+    feeds = [
         ('RemoteOK', _fetch_remoteok_feed),
         ('Remotive', lambda prefs, now: fetch_remotive(prefs).jobs),
         ('Arbeitnow', lambda prefs, now: fetch_arbeitnow(prefs).jobs),
-    ]:
+    ]
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        pending = [(label, pool.submit(fetcher, preferences, fetched_at)) for label, fetcher in feeds]
+    for label, future in pending:
         try:
-            fetched = fetcher(preferences, fetched_at)
+            fetched = future.result()
             matched = [job for job in fetched if _job_matches_query(job, preferences)]
             jobs.extend(matched)
             messages.append(f'{label}: {len(matched)} matched from {len(fetched)} public feed jobs')
@@ -512,23 +530,33 @@ def _discover_deep_links(preferences: SearchPreference) -> tuple[list[Discovered
 
 def _deep_discovery_queries(preferences: SearchPreference) -> list[str]:
     region = normalize_region({'region': preferences.region})
-    place = ', '.join(preferences.countries[:3]) or region.label or 'remote'
+    place = preferences.countries[0] if len(preferences.countries) == 1 else region.label
     base = f'"{preferences.query}" {place} jobs'
     remote = ' remote' if preferences.remote_only else ''
-    visa = ' visa sponsorship relocation' if preferences.visa_sponsorship in {'required', 'preferred'} else ''
-    return [
-        f'{base}{remote}{visa} apply',
-        f'{base} official careers{remote}{visa}',
-        f'site:boards.greenhouse.io {base}{remote}{visa}',
-        f'site:jobs.lever.co {base}{remote}{visa}',
-        f'site:ashbyhq.com {base}{remote}{visa}',
-        f'site:workdayjobs.com {base}{remote}{visa}',
-        f'site:wellfound.com/jobs {base}{remote}{visa}',
-        f'site:remoteok.com {base}{remote}',
-        f'site:linkedin.com/jobs/view {base}',
-        f'site:naukri.com {preferences.query} {place}',
-        f'site:instahyre.com {preferences.query} {place}',
-    ]
+    visa = ' visa sponsorship' if preferences.visa_sponsorship == 'required' else ''
+    return [f'site:{host} {base}{remote}{visa}' for host in PUBLIC_BOARDS]
+
+
+PUBLIC_BOARDS = ('job-boards.greenhouse.io', 'jobs.lever.co', 'jobs.ashbyhq.com',
+                 'myworkdayjobs.com', 'boards.greenhouse.io', 'jobs.smartrecruiters.com')
+
+
+def _public_board_url(url: str) -> bool:
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        host = parsed.hostname or ''
+        return (parsed.scheme == 'https' and parsed.port in (None, 443)
+                and parsed.username is None and parsed.path.count('/') >= 2
+                and any(host == board or host.endswith('.' + board) for board in PUBLIC_BOARDS))
+    except ValueError:
+        return False
+
+
+class _BoardRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not _public_board_url(newurl):
+            return None
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
 def _discover_with_tavily(queries: list[str], api_key: str) -> list[DiscoveredJobLink]:
@@ -569,7 +597,7 @@ def _discover_with_tavily(queries: list[str], api_key: str) -> list[DiscoveredJo
                 description=content,
                 source_id='tavily',
                 source_name='Tavily Search',
-                link_only=True,
+                link_only=is_protected_job_domain(url),
             ))
     return links
 
@@ -604,7 +632,11 @@ def _discover_with_google(queries: list[str], api_key: str, cse_id: str) -> list
     return links
 
 def _extract_job_from_html(url: str, page_html: str, source_id: str, source_name: str, fetched_at: str, fallback: DiscoveredJobLink | None = None) -> JobPosting | None:
-    if _looks_blocked(page_html):
+    if _looks_blocked(page_html) or re.search(r'no longer accepting applications|this (job|position) (has expired|has been filled)', page_html, re.I):
+        return None
+    for expiry in re.findall(r'"validThrough"\s*:\s*"(\d{4}-\d{2}-\d{2})', page_html):
+        if expiry < fetched_at[:10]:
+            return None
         return None
     json_job = _extract_json_ld_job(url, page_html, source_id, source_name, fetched_at)
     if json_job:
@@ -613,16 +645,19 @@ def _extract_job_from_html(url: str, page_html: str, source_id: str, source_name
     parser.feed(page_html[:MAX_PAGE_BYTES])
     title = parser.heading or _page_title(page_html) or (fallback.title if fallback else '')
     text = _clean_visible_text(' '.join(parser.text_parts))
-    if len(text) < 80 and fallback:
-        text = fallback.description
+    if fallback and (not parser.heading or not re.search(r'apply|responsibilities|qualifications', text, re.I)):
+        return None
     if not title or len(text) < 40:
         return None
-    company = _company_from_title(title) or _company_from_text(text) or (fallback.source_name if fallback else 'Unknown company')
+    company = _company_from_title(_page_title(page_html)) or _company_from_title(title) or _company_from_text(text)
+    if not company and fallback:
+        return None
+    company = company or 'Unknown company'
     location = _location_from_text(text) or 'Not specified'
     signal_text = f'{title} {location} {text}'
     return JobPosting(
         id=f'{source_id}:{_stable_hash(url)}', source_id=source_id, source_name=source_name, title=_strip_title_noise(title), company=company,
-        location=location, country=detect_country(signal_text), remote=detect_remote_signal(signal_text), visa_sponsorship=detect_visa_signal(signal_text),
+        location=location, country=detect_country(location), remote=detect_remote_signal(signal_text), visa_sponsorship=detect_visa_signal(signal_text),
         description=text[:5000], tags=['deep-search', 'public-page'], posted_at=_date_from_text(text), apply_url=url, fetched_at=fetched_at,
     )
 
@@ -642,24 +677,12 @@ def _extract_json_ld_job(url: str, page_html: str, source_id: str, source_name: 
             signal_text = f'{title} {company} {location} {description}'
             return JobPosting(
                 id=f'{source_id}:{_stable_hash(url)}', source_id=source_id, source_name=source_name, title=title, company=company,
-                location=location, country=detect_country(signal_text), remote=detect_remote_signal(signal_text), visa_sponsorship=detect_visa_signal(signal_text),
+                location=location, country=detect_country(location), remote=detect_remote_signal(signal_text), visa_sponsorship=detect_visa_signal(signal_text),
                 description=description[:5000], tags=['deep-search', 'json-ld'], posted_at=_string(item.get('datePosted')) or None,
                 apply_url=url, fetched_at=fetched_at,
             )
     return None
 
-
-def _job_from_discovered_link(link: DiscoveredJobLink, preferences: SearchPreference, fetched_at: str) -> JobPosting | None:
-    title = link.title or preferences.query.title()
-    description = link.description
-    if not title or len(description) < 20:
-        return None
-    signal_text = f'{title} {description}'
-    return JobPosting(
-        id=f'{link.source_id}:{_stable_hash(link.url)}', source_id=link.source_id, source_name=link.source_name, title=_strip_title_noise(title), company=_company_from_title(title) or _domain_label(link.url),
-        location='Public search result', country=detect_country(signal_text), remote=detect_remote_signal(signal_text), visa_sponsorship=detect_visa_signal(signal_text),
-        description=description, tags=['deep-search', 'snippet-only'], posted_at=None, apply_url=link.url, fetched_at=fetched_at,
-    )
 
 
 def is_protected_job_domain(url: str) -> bool:
@@ -706,14 +729,27 @@ def _job_matches_query(job: JobPosting, preferences: SearchPreference) -> bool:
     family_in_title = any(term in title for term in ROLE_FAMILY_TITLE_TERMS)
     if family_requested and not family_in_title:
         return False
-    title_hits = sum(1 for term in terms if term in title or term in tags)
-    total_hits = sum(1 for term in terms if term in haystack)
+    def matches(term: str, text: str) -> bool:
+        return bool(re.search(rf'(?<!\w){re.escape(term)}(?!\w)', text))
+
+    if 'software' in raw_terms and {'engineer', 'developer'}.intersection(raw_terms) and not set(raw_terms) - QUERY_STOP_WORDS:
+        return family_in_title and any(word in title for word in ('software', 'developer', 'full stack', 'full-stack', 'backend', 'frontend', 'platform', 'infrastructure', 'web engineer'))
+    if 'manager' in raw_terms and 'manager' not in title:
+        return False
+    if 'analyst' in raw_terms and 'analyst' not in title:
+        return False
+    if 'designer' in raw_terms and 'designer' not in title:
+        return False
+    if 'data' in terms and not matches('data', title):
+        return False
+    title_hits = sum(1 for term in terms if matches(term, title + ' ' + tags))
+    total_hits = sum(1 for term in terms if matches(term, haystack))
     if len(terms) == 1:
         term = terms[0]
         if term == 'data':
-            return term in title or term in tags
-        return term in title or term in tags or (family_in_title and description.count(term) >= 2)
-    return (title_hits >= 1 and family_in_title) or total_hits >= len(terms)
+            return title_hits > 0
+        return title_hits > 0 or (family_in_title and len(re.findall(rf"(?<!\w){re.escape(term)}(?!\w)", description)) >= 2)
+    return title_hits >= 1 and total_hits >= len(terms)
 
 def _query_terms(query: str) -> list[str]:
     raw_terms = [term for term in re.findall(r'[a-z0-9+#.]+', query.lower()) if len(term) > 1]
@@ -747,7 +783,7 @@ def _dedupe_deep_jobs(jobs: list[JobPosting]) -> list[JobPosting]:
 
 def _read_text(url: str) -> str:
     request = urllib.request.Request(url, headers={'User-Agent': 'job-search-curation-agent/0.3', 'Accept': 'text/html,application/xhtml+xml'})
-    with urllib.request.urlopen(request, timeout=10) as response:
+    with urllib.request.build_opener(_BoardRedirect).open(request, timeout=6) as response:
         raw = response.read(MAX_PAGE_BYTES)
         charset = response.headers.get_content_charset() or 'utf-8'
         return raw.decode(charset, errors='replace')

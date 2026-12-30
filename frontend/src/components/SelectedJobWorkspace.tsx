@@ -5,12 +5,13 @@ import { resumeDownloadFilename } from '../lib/downloads';
 import { ApplyLink } from './JobResults';
 
 interface SelectedJobWorkspaceProps {
+  saved: boolean;
   selected: SearchResult | null;
   resumeText: string;
   onSaveProspect: (job: JobPosting, evaluation: FitEvaluation) => void;
 }
 
-export function SelectedJobWorkspace({ selected, resumeText, onSaveProspect }: SelectedJobWorkspaceProps) {
+export function SelectedJobWorkspace({ saved, selected, resumeText, onSaveProspect }: SelectedJobWorkspaceProps) {
   const [resumeDraft, setResumeDraft] = useState<ResumeDraft | null>(null);
   const [outreachDrafts, setOutreachDrafts] = useState<OutreachDraft[]>([]);
   const [busy, setBusy] = useState<'resume' | 'outreach' | ''>('');
@@ -85,15 +86,17 @@ export function SelectedJobWorkspace({ selected, resumeText, onSaveProspect }: S
           <p className="eyebrow">Selected role</p>
           <h2 id="workspace-heading">{selected.job.title}</h2>
         </div>
-        <button className="icon-button" type="button" onClick={() => onSaveProspect(selected.job, selected.evaluation)} title="Save prospect" aria-label="Save prospect">
-          <Save size={17} />
+        <button disabled={saved} className="secondary-button" type="button" onClick={() => onSaveProspect(selected.job, selected.evaluation)} >
+          <Save size={17} /> {saved ? 'Saved' : 'Save'}
         </button>
       </div>
 
       <div className="workspace-summary">
         <strong>{selected.job.company}</strong>
         <span>{selected.job.location}</span>
-        <ApplyLink href={selected.job.applyUrl} />
+        {selected.job.sourceId === 'seeded' ? <strong>Sample role</strong> : <ApplyLink href={selected.job.applyUrl} />}
+        <details><summary>Job description</summary>{selected.job.description}</details>
+        <div className="skills">{selected.evaluation.matchedSkills.map(skill => <span key={skill}>{skill}</span>)}</div>
       </div>
 
       <div className="score-band">
@@ -130,7 +133,7 @@ export function SelectedJobWorkspace({ selected, resumeText, onSaveProspect }: S
           </div>
           <ul>{resumeDraft.changeSummary.map((item) => <li key={item}>{item}</li>)}</ul>
           {resumeDraft.warnings.length > 0 && <p className="warning-text">{resumeDraft.warnings.join(' ')}</p>}
-          <textarea value={resumeDraft.draftText} readOnly />
+          <textarea aria-label="Edit tailored resume" value={resumeDraft.draftText} onChange={event => setResumeDraft({...resumeDraft, draftText: event.target.value})} />
         </section>
       )}
 
@@ -141,13 +144,14 @@ export function SelectedJobWorkspace({ selected, resumeText, onSaveProspect }: S
             <article key={draft.id} className="message-draft">
               <strong>{draft.channel}{draft.subject ? ` - ${draft.subject}` : ''}</strong>
               <p>{draft.contactHint}</p>
-              <textarea value={draft.message} readOnly />
+              <textarea aria-label={`Edit ${draft.channel} draft`} value={draft.message}
+                onChange={event => setOutreachDrafts(outreachDrafts.map(item => item.id === draft.id ? {...item, message: event.target.value} : item))} />
             </article>
           ))}
         </section>
       )}
 
-      <div className="approval-boundary">No application or outreach is submitted from this app without your explicit review and external action.</div>
+      <div className="approval-boundary">Review your drafts before sending. Edits last until you switch roles or run a new search.</div>
     </section>
   );
 }

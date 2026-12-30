@@ -26,11 +26,11 @@ class CandidateProfile:
 class SearchPreference:
     query: str = 'software engineer'
     region: str = 'eu_uk'
-    countries: list[str] = field(default_factory=lambda: ['Germany', 'Netherlands', 'Ireland', 'France', 'Spain', 'United Kingdom'])
+    countries: list[str] = field(default_factory=list)
     remote_only: bool = False
     visa_sponsorship: VisaPreference = 'preferred'
     sources: list[str] = field(default_factory=lambda: ['deep', 'official'])
-    official_companies: list[str] = field(default_factory=lambda: ['bmw', 'example-greenhouse'])
+    official_companies: list[str] = field(default_factory=lambda: ['stripe', 'cloudflare', 'gitlab'])
     search_mode: str = 'live'
 
 

@@ -91,5 +91,45 @@ class AdzunaConnectorTest(unittest.TestCase):
         self.assertIn('before page 2 failed', result.status.message)
 
 
+@patch.dict(os.environ, {'ADZUNA_APP_ID': 'test-id', 'ADZUNA_APP_KEY': 'test-key',
+                         'ADZUNA_RESULTS_PER_PAGE': '2', 'ADZUNA_MAX_RESULTS': '0'})
+class AdzunaIntegrationTest(unittest.TestCase):
+    def test_country_routing_and_ranking_from_api_payload(self):
+        from api.search import _preferences_from_payload
+        from backend.services.search import search_jobs
+        from backend.tests.fixtures import FIXTURE_RESUME
+        for country, code in [('India', 'in'), ('Australia', 'au'), ('United States', 'us'),
+                              ('Germany', 'de'), ('France', 'fr'), ('Netherlands', 'nl'), ('United Kingdom', 'gb')]:
+            prefs = _preferences_from_payload({'searchMode': 'adzuna', 'countries': [country], 'query': 'software engineer'})
+            jobs = [adzuna_item('1'), adzuna_item('2', 'Sales Manager')]
+            for item in jobs:
+                item['location'] = {'display_name': country}
+            with patch.object(sources, '_read_json', return_value={'count': 2, 'results': jobs}) as reader:
+                response = search_jobs(FIXTURE_RESUME, prefs)
+            self.assertIn(f'/jobs/{code}/search/1', reader.call_args.args[0])
+            self.assertEqual([result.job.title for result in response.results], ['Software Engineer'])
+            self.assertEqual(response.results[0].job.country, country)
+
+    def test_repeated_pages_stop_without_duplicate_jobs(self):
+        page = {'results': [adzuna_item('1'), adzuna_item('2')]}
+        with patch.object(sources, '_read_json', return_value=page) as reader:
+            result = fetch_adzuna(SearchPreference(region='india'))
+        self.assertEqual(reader.call_count, 2)
+        self.assertEqual(result.status.status, 'degraded')
+        self.assertEqual(len(result.jobs), 2)
+
+    def test_provider_errors_do_not_expose_keys(self):
+        with patch.object(sources, '_read_json', side_effect=RuntimeError('app_key=test-key')):
+            result = fetch_adzuna(SearchPreference(region='india'))
+        self.assertNotIn('test-key', result.status.message)
+        self.assertEqual(result.status.status, 'degraded')
+
+    def test_missing_credentials_never_call_network(self):
+        with patch.dict(os.environ, {'ADZUNA_APP_KEY': ''}), patch.object(sources, '_read_json') as reader:
+            result = fetch_adzuna(SearchPreference(region='india'))
+        reader.assert_not_called()
+        self.assertEqual(result.status.status, 'disabled')
+
+
 if __name__ == '__main__':
     unittest.main()

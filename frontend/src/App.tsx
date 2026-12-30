@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { BriefcaseBusiness, RefreshCw, Search, ShieldCheck } from 'lucide-react';
+import { Compass, Bookmark, ArrowRight, Search } from 'lucide-react';
 import type { FitEvaluation, JobPosting, Prospect, SearchPreference, SearchResponse, SearchResult, SourceStatus } from './lib/types';
 import { JobResults } from './components/JobResults';
 import { PreferencesPanel } from './components/PreferencesPanel';
@@ -17,11 +17,11 @@ Experience with accessibility, testing, product analytics, and stakeholder commu
 const defaultPreferences: SearchPreference = {
   query: 'software engineer',
   region: 'eu_uk',
-  countries: ['Germany', 'Netherlands', 'Ireland', 'France', 'Spain', 'United Kingdom'],
+  countries: ['Germany', 'Netherlands', 'Ireland', 'France', 'Spain', 'Sweden', 'Denmark', 'United Kingdom'],
   remoteOnly: false,
   visaSponsorship: 'preferred',
   sources: ['deep', 'official'],
-  officialCompanies: ['bmw', 'example-greenhouse'],
+  officialCompanies: ['stripe', 'cloudflare', 'gitlab'],
   searchMode: 'live',
 };
 
@@ -33,24 +33,44 @@ export function App() {
   const [sourceStatuses, setSourceStatuses] = useState<SourceStatus[]>([]);
   const [selected, setSelected] = useState<SearchResult | null>(null);
   const [prospects, setProspects] = useState<Prospect[]>(() => prospectStore.listProspects());
+  const [parsing, setParsing] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
 
-  async function runSearch() {
+  const [savedView, setSavedView] = useState(false);
+  const [snapshot, setSnapshot] = useState(sampleResume);
+  const [revision, setRevision] = useState(0);
+
+  async function runSearch(demo = false) {
+    const cv = demo ? sampleResume : resumeText;
+    const filters = demo ? { ...defaultPreferences, sources: ['seeded'] } : preferences;
+    setResults([]);
+    setSelected(null);
+    setSourceStatuses([]);
+    setRevision(value => value + 1);
+    setSnapshot(cv);
     setLoading(true);
     setError('');
     try {
       const response = await fetch('/api/search', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ resumeText, preferences }),
+        body: JSON.stringify({ resumeText: cv, preferences: filters }),
       });
-      if (!response.ok) throw new Error(`Search endpoint returned ${response.status}`);
+      if (!response.ok) {
+        const failure = await response.json().catch(() => ({}));
+        throw new Error(failure.message || 'Search service unavailable. Check the API and try again.');
+      }
       const payload = await response.json() as SearchResponse;
       setResults(payload.results);
       setSourceStatuses(payload.sourceStatuses);
       setSelected(payload.results[0] ?? null);
-      if (!payload.results.length) setError('No matching jobs returned for the active EU filters.');
+      if (!payload.results.length) {
+        const unavailable = payload.sourceStatuses.every(source => source.status !== 'available');
+        setError(unavailable
+          ? payload.sourceStatuses[0]?.message || 'No results. Check the source report or try another source.'
+          : 'No matches found. Try a broader role or relax the remote and visa filters.');
+      }
     } catch (apiError) {
       setError(apiError instanceof Error ? apiError.message : 'Search failed.');
     } finally {
@@ -71,43 +91,44 @@ export function App() {
   return (
     <main className="app-shell">
       <header className="topbar">
-        <div>
-          <p className="eyebrow">EU prospect assembly</p>
-          <h1>Job Search Curation Agent</h1>
-        </div>
-        <div className="topbar__meta" aria-label="Active operating guardrails">
-          <span><ShieldCheck size={16} /> EU active</span>
-          <span><BriefcaseBusiness size={16} /> User-reviewed apply</span>
-        </div>
+        <strong><Compass size={29}/> Trailhead</strong>
+        <nav aria-label="Workspace">
+          <button aria-pressed={!savedView} onClick={() => setSavedView(false)}><Search size={16}/>Discover</button>
+          <button aria-pressed={savedView} onClick={() => setSavedView(true)}><Bookmark size={16}/>Saved ({prospects.length})</button>
+        </nav>
       </header>
-
-      <section className="control-grid" aria-label="Search controls">
-        <ResumePanel resumeText={resumeText} onChange={setResumeText} onLoadSample={() => setResumeText(sampleResume)} />
-        <PreferencesPanel preferences={preferences} onChange={setPreferences} onSearch={runSearch} loading={loading} />
-      </section>
-
+      <div hidden={savedView}>
+        <section className="hero">
+          <p className="eyebrow">Job search workspace</p>
+          <h1>Find your next role.</h1>
+          <p>Compare jobs against your resume and tailor each application.</p>
+          <button disabled={loading || parsing} onClick={() => runSearch(true)}>Try a sample search <ArrowRight size={16}/></button>
+        </section>
+      <fieldset disabled={loading} className="control-grid" aria-label="Search controls">
+        <ResumePanel parsing={parsing} onParsing={setParsing} sample={resumeText === sampleResume} resumeText={resumeText} onChange={setResumeText} onLoadSample={() => setResumeText(sampleResume)} />
+        <PreferencesPanel preferences={preferences} onChange={setPreferences} onSearch={() => runSearch()} loading={loading} disabled={parsing || !resumeText.trim()} />
+      </fieldset>
+      {loading && <p role="status">Checking sources and scoring roles...</p>}
+      {revision > 0 && !loading && <div ref={node => { if (node && node.dataset.seen !== String(revision)) { node.dataset.seen = String(revision); node.scrollIntoView(); } }} />}
       {sourceStatuses.length > 0 && (
-        <section className="source-strip" aria-label="Source status">
+        <details className="source-strip" aria-label="Source status">
+          <summary>Source report &middot; {sourceStatuses.length} checked</summary>
           {sourceStatuses.map((status) => (
             <span key={`${status.sourceId}-${status.message}`} className={`source-pill source-pill--${status.status}`}>
-              {status.sourceId}: {status.message}
+              {status.sourceId} / {status.status} &mdash; {status.message}
             </span>
           ))}
-        </section>
+        </details>
       )}
 
       {error && <div className="notice" role="status">{error}</div>}
 
-      <section className="work-grid">
+      {selected && <section className="work-grid">
         <JobResults results={results} selectedId={selected?.job.id} onSelect={setSelected} loading={loading} />
-        <SelectedJobWorkspace selected={selected} resumeText={resumeText} onSaveProspect={saveProspect} />
-        <ProspectBoard prospects={prospects} onUpdateProspect={updateProspect} />
-      </section>
-
-      <button className="floating-search" type="button" onClick={runSearch} disabled={loading} aria-label="Run EU job search">
-        {loading ? <RefreshCw size={18} className="spin" /> : <Search size={18} />}
-      </button>
+        <SelectedJobWorkspace key={selected.job.id} saved={prospects.some(p => p.job.id === selected.job.id || p.job.applyUrl === selected.job.applyUrl)} selected={selected} resumeText={snapshot} onSaveProspect={saveProspect} />
+      </section>}
+      </div>
+      {savedView && <ProspectBoard prospects={prospects} onUpdateProspect={updateProspect} />}
     </main>
   );
 }
-

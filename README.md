@@ -1,6 +1,10 @@
-# Job Search Engine, powered by Adzuna and OpenAI
+# Trailhead | Job Search Engine powered by Adzuna and OpenAI
 
 A full-stack job search and curation workbench for finding relevant roles, ranking them against a resume, preparing tailored application material, and tracking hiring prospects. The app is built around an EU-first job search workflow, with Adzuna support for live job listings and optional OpenAI-powered personalization for resume and outreach drafts.
+
+![Trailhead desktop search](output/playwright/desktop.png)
+
+[Mobile preview](output/playwright/mobile.png)
 
 ## Live Deployment
 
@@ -28,7 +32,7 @@ The goal is not just to list jobs. It gives the candidate a structured workspace
 - **Live search controls**: search by role, region, countries, source selection, remote-only preference, and visa sponsorship preference.
 - **Deep web crawl source**: uses public job feeds plus Tavily-powered web discovery to find role-specific public job pages, ATS links, remote job boards, and public listing pages.
 - **Adzuna search mode**: query Adzuna with configured credentials and fetch paginated results with total-count status messages.
-- **Multiple source types**: supports Deep web crawl, Arbeitnow, Remotive, RemoteOK, official company career links, Greenhouse-style boards, seeded examples, Tavily discovery, and Adzuna.
+- **Multiple source types**: supports Deep web crawl, Arbeitnow, Remotive, RemoteOK, employer job postings, Greenhouse-style boards, seeded examples, Tavily discovery, and Adzuna.
 - **Fit evaluation**: ranks jobs using resume signals, matched skills, gaps, seniority hints, location fit, remote fit, and visa sponsorship signals.
 - **Explainable recommendations**: each selected job shows fit score, confidence, strengths, and risks before the user takes action.
 - **Tailored resume drafts**: creates a role-specific resume draft and change summary for the selected job while preserving truthful source facts.
@@ -40,16 +44,16 @@ The goal is not just to list jobs. It gives the candidate a structured workspace
 
 ### Live Search
 
-Live Search now defaults to **Deep web crawl** plus selected official sites. Deep web crawl combines public job feeds and search-based discovery:
+Live Search now defaults to **Feeds + web search** plus selected official sites. Deep web crawl combines public job feeds and search-based discovery:
 
 - RemoteOK, Remotive, and Arbeitnow public feeds for no-key baseline coverage.
 - Tavily Search, when `TAVILY_API_KEY` is configured, for broader public web discovery across job boards, ATS pages, official career pages, and public listing pages.
 - Optional Brave Search and Google Programmable Search environment hooks are documented for future backup discovery.
-- Official company career links for selected companies.
+- Direct job postings from selected employer boards.
 - Greenhouse-style board integrations where a public board API exists.
-- Seeded examples only when explicitly enabled.
+- Fictional examples are isolated in sample search.
 
-Live Search deduplicates jobs by semantic job identity and apply URL, then filters by the active role query, region, remote preference, and visa preference. Search statuses explain which sources returned feed jobs, Tavily links, snippet-only links, or degraded results.
+Live Search filters by role, location, remote preference and visa preference before deduplicating by listing identity and application URL. Search statuses explain which sources returned feed jobs, Tavily links, excluded links, or degraded results.
 
 ### Adzuna Search
 
@@ -131,7 +135,13 @@ Run the full test suite:
 npm test
 ```
 
-Start the local development server:
+Start the API and frontend in separate terminals from the project root. Set optional API keys in the Python process environment. Vite proxies requests to port 8765.
+
+```bash
+python dev_api.py
+```
+
+In the second terminal:
 
 ```bash
 npm run dev
@@ -143,16 +153,13 @@ Build for production:
 npm run build
 ```
 
-## Validation Status
+## Search coverage and validation
 
-Current validation used before publishing this project:
+Try a sample search for a fictional role without API credentials. Live search uses public feeds and Stripe, Cloudflare and GitLab boards by default. Select one country to exclude unknown locations. The combined European view also accepts Europe-wide listings. Remote / Global includes country-restricted remote roles. Check eligibility and availability on the linked posting.
 
-- Backend unit tests: 41 tests passing.
-- Frontend Vitest tests: 2 test files passing.
-- Production build validated with `npm run build`.
-- Tavily-enabled smoke test validated different result sets for `generative ai engineer`, `data engineer`, and `backend engineer`.
+Adzuna requires credentials and one market per search. The interface supports the UK, Germany, France, Netherlands, India, Australia and the US. Other listed countries use live search.
 
-There is currently no `npm run lint` script in `package.json`.
+Run `npm test` and `npm run build` before deployment.
 
 ## Deployment
 
@@ -175,7 +182,7 @@ This app is designed as a candidate-side assistant. It does not:
 - Submit job applications.
 - Send outreach messages.
 - Bypass login, CAPTCHA, payment, protected pages, or legal attestations.
-- Treat protected platforms as snippet/search-result links when full public page extraction is not available.
+- Skip protected and snippet-only links. Web discovery follows public posting URLs on supported recruiting boards.
 - Invent resume experience that is not supported by the provided resume or user input.
 
 It prepares drafts, explanations, and apply links so the user can review and take the final action manually.

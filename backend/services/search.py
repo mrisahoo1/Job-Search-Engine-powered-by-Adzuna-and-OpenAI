@@ -1,14 +1,16 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from typing import Iterable
 import re
+from urllib.parse import urlsplit
 
 from backend.services.matching import evaluate_job_match
 from backend.services.models import JobPosting, SearchPreference, SearchResponse, SearchResult, SourceStatus
 from backend.services.regions import normalize_region
 from backend.services.resume import extract_resume_profile
-from backend.services.sources import SourceFetcher, SourceResult, adzuna_sources, live_sources
+from backend.services.sources import _job_matches_query, _location_matches, SourceFetcher, SourceResult, adzuna_sources, live_sources
 
 
 def search_jobs(resume_text: str, preferences: SearchPreference, sources: Iterable[SourceFetcher] | None = None) -> SearchResponse:
@@ -24,17 +26,22 @@ def search_jobs(resume_text: str, preferences: SearchPreference, sources: Iterab
     selected_sources = [source for source in source_pool if _source_enabled(source, preferences)]
     jobs: list[JobPosting] = []
     statuses: list[SourceStatus] = []
-    for index, source in enumerate(selected_sources, start=1):
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        pending = [pool.submit(source, preferences) for source in selected_sources]
+    for index, future in enumerate(pending, start=1):
         try:
-            result: SourceResult = source(preferences)
+            result: SourceResult = future.result()
             jobs.extend(result.jobs)
             statuses.append(result.status)
         except Exception as exc:
             statuses.append(SourceStatus(f'source-{index}', 'degraded', str(exc) or 'Source failed'))
 
-    filtered = _filter_jobs(_dedupe_jobs(jobs), preferences)
+    filtered = _dedupe_jobs(_filter_jobs(jobs, preferences))
     results = [SearchResult(job, evaluate_job_match(profile, job, preferences)) for job in filtered]
-    results.sort(key=lambda result: (_query_relevance(result.job, preferences), result.evaluation.score), reverse=True)
+    results.sort(key=lambda result: (
+        result.evaluation.score + min(30, 2 * _query_relevance(result.job, preferences)),
+        result.job.source_id.startswith('official:'),
+    ), reverse=True)
     return SearchResponse(results=results, source_statuses=statuses, fetched_at=datetime.now(timezone.utc).isoformat())
 
 
@@ -49,7 +56,7 @@ def _source_enabled(source: SourceFetcher, preferences: SearchPreference) -> boo
     if name.startswith('fetch_remotive'):
         return 'remotive' in preferences.sources
     if name.startswith('fetch_adzuna'):
-        return 'adzuna' in preferences.sources
+        return preferences.search_mode == 'adzuna' or 'adzuna' in preferences.sources
     if name.startswith('fetch_official'):
         return 'official' in preferences.sources
     if name.startswith('seeded'):
@@ -59,7 +66,11 @@ def _source_enabled(source: SourceFetcher, preferences: SearchPreference) -> boo
 
 def _dedupe_jobs(jobs: list[JobPosting]) -> list[JobPosting]:
     seen: dict[str, JobPosting] = {}
-    for job in jobs:
+    urls = set()
+    for job in sorted(jobs, key=lambda item: not item.source_id.startswith('official:')):
+        if job.apply_url in urls:
+            continue
+        urls.add(job.apply_url)
         seen.setdefault(_dedupe_key(job), job)
     return list(seen.values())
 
@@ -78,7 +89,17 @@ def _filter_jobs(jobs: list[JobPosting], preferences: SearchPreference) -> list[
             continue
         if preferences.visa_sponsorship == 'required' and job.visa_sponsorship != 'yes':
             continue
-        if preferences.countries and job.country and job.country not in preferences.countries and preferences.region != 'remote_global':
+        if not _location_matches(job, preferences):
+            continue
+        if job.source_id == 'seeded' and preferences.sources != ['seeded']:
+            continue
+        if job.source_id != 'seeded' and not _job_matches_query(job, preferences):
+            continue
+        try:
+            url = urlsplit(job.apply_url)
+            if url.scheme not in ('https', 'http') or not url.hostname or url.username or url.path in ('', '/'):
+                continue
+        except ValueError:
             continue
         filtered.append(job)
     return filtered
@@ -86,7 +107,7 @@ def _filter_jobs(jobs: list[JobPosting], preferences: SearchPreference) -> list[
 
 def _query_relevance(job: JobPosting, preferences: SearchPreference) -> int:
     stop_words = {'and', 'the', 'for', 'with', 'job', 'jobs', 'role', 'roles', 'remote', 'hybrid', 'onsite', 'senior', 'lead', 'staff', 'engineer', 'developer', 'manager', 'software', 'full', 'stack'}
-    raw_terms = [term.lower() for term in re.findall(r'[a-z0-9+#.]+', preferences.query) if len(term) > 1]
+    raw_terms = [term.lower() for term in re.findall(r'[a-z0-9+#.]+', preferences.query.lower()) if len(term) > 1]
     terms = [term for term in raw_terms if term not in stop_words] or raw_terms[:3]
     title = job.title.lower()
     tags = ' '.join(job.tags).lower()
